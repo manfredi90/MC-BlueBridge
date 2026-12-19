@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BlueBridge Bluetooth</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --card: #ffffff; --text: #1b1d22; --muted: #5f6673; --line: #dde0e6;
+    --accent: #2563eb; --accent-text: #ffffff; --ok: #15803d; --err: #b91c1c; --mono-bg: #f0f2f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111317; --card: #1b1e24; --text: #e8eaee; --muted: #9aa1ad; --line: #2c3038;
+            --accent: #5b8cff; --accent-text: #0b0d10; --ok: #4ade80; --err: #f87171; --mono-bg: #14171c; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 560px; margin: 0 auto; padding: 20px 16px 48px; }
+  h1 { font-size: 1.4rem; margin: 4px 0 2px; }
+  .sub { color: var(--muted); margin: 0 0 18px; font-size: .95rem; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 14px; }
+  .card h2 { font-size: 1rem; margin: 0 0 10px; }
+  button, select, input { font: inherit; }
+  button { border: 0; border-radius: 10px; padding: 10px 16px; background: var(--accent); color: var(--accent-text);
+           font-weight: 600; cursor: pointer; }
+  button.secondary { background: transparent; color: var(--text); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .grow { flex: 1 1 160px; min-width: 0; }
+  select, input { width: 100%; padding: 9px 10px; border-radius: 10px; border: 1px solid var(--line);
+                  background: var(--bg); color: var(--text); }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 0; }
+  dt { color: var(--muted); }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  .status { font-size: .95rem; color: var(--muted); margin-top: 10px; }
+  .status.ok { color: var(--ok); } .status.err { color: var(--err); }
+  .note { color: var(--muted); font-size: .88rem; margin: 10px 0 0; }
+  ul.list { list-style: none; padding: 0; margin: 0; }
+  ul.list li { padding: 8px 0; border-top: 1px solid var(--line); display: flex; justify-content: space-between; gap: 10px; }
+  ul.list li:first-child { border-top: 0; }
+  .tag { color: var(--muted); font-size: .85rem; }
+  pre { background: var(--mono-bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px; margin: 10px 0 0;
+        max-height: 260px; overflow: auto; font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
+  .hidden { display: none; }
+  code { font: .9em ui-monospace, Menlo, Consolas, monospace; }
+</style>
+</head>
+<body>
+<main>
+  <h1>BlueBridge via Bluetooth</h1>
+  <p class="sub">Pagina di prova: gestione dell'adattatore senza cavo, con lo stesso protocollo della porta USB.</p>
+
+  <section class="card">
+    <div class="row">
+      <button id="connect">Collega</button>
+      <button id="disconnect" class="secondary hidden">Scollega</button>
+    </div>
+    <div id="status" class="status">Spegni o scollega i controller: l'adattatore è visibile solo quando nessun controller è collegato.</div>
+    <p id="unsupported" class="note hidden">Questo browser non supporta Web Bluetooth. Usa Chrome su Android o Chrome/Edge su PC; su iPhone serve il browser Bluefy.</p>
+  </section>
+
+  <div id="panels" class="hidden">
+    <section class="card">
+      <h2>Adattatore</h2>
+      <dl>
+        <dt>Nome</dt><dd id="info-name">–</dd>
+        <dt>Firmware</dt><dd id="info-fw">–</dd>
+        <dt>Indirizzo BT</dt><dd><span id="info-addr">–</span> <button id="copy-addr" class="secondary" style="padding:4px 10px;margin-left:6px">Copia</button></dd>
+        <dt>Modalità</dt><dd id="info-mode">–</dd>
+      </dl>
+    </section>
+
+    <section class="card">
+      <h2>Modalità di uscita</h2>
+      <div class="row">
+        <div class="grow"><select id="mode-select"></select></div>
+        <button id="mode-apply">Applica</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Pairing</h2>
+      <div class="row">
+        <button id="pair-start">Avvia pairing</button>
+        <button id="pair-stop" class="secondary">Ferma</button>
+      </div>
+      <p class="note">Quando un controller si collega, l'adattatore chiude la connessione con il telefono.</p>
+    </section>
+
+    <section class="card">
+      <h2>Controller memorizzati</h2>
+      <ul id="controllers" class="list"><li class="tag">–</li></ul>
+    </section>
+
+    <section class="card">
+      <h2>Comando libero</h2>
+      <div class="row">
+        <div class="grow"><input id="raw" placeholder="es. STATUS oppure OUTPUT_SET|6" autocapitalize="characters" autocomplete="off"></div>
+        <button id="raw-send">Invia</button>
+      </div>
+      <pre id="log"></pre>
+    </section>
+  </div>
+</main>
+
+<script type="module">
+import { BlueBridgeBle } from './bluebridge-ble.js';
+
+const $ = (id) => document.getElementById(id);
+const bb = new BlueBridgeBle();
+let modes = [];
+
+function setStatus(text, kind = '') {
+  const el = $('status');
+  el.textContent = text;
+  el.className = 'status' + (kind ? ' ' + kind : '');
+}
+function log(line) {
+  const el = $('log');
+  el.textContent += line + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+function showConnected(on) {
+  $('panels').classList.toggle('hidden', !on);
+  $('connect').classList.toggle('hidden', on);
+  $('disconnect').classList.toggle('hidden', !on);
+}
+async function run(name, ...args) {
+  log('> ' + [name, ...args].join('|'));
+  const r = await bb.command(name, ...args);
+  log('< ' + r.status + ' ' + r.payload);
+  if (!r.ok) throw new Error(r.payload || name);
+  return r;
+}
+
+async function refresh() {
+  const hello = (await run('HELLO')).json || {};
+  $('info-name').textContent = hello.adapter_name || '–';
+  $('info-fw').textContent = hello.firmware || '–';
+  $('info-addr').textContent = hello.bt_address || '–';
+  const out = (await run('OUTPUT_GET')).json || {};
+  $('info-mode').textContent = out.name ?? '–';
+  const list = (await run('OUTPUT_MODES')).json || {};
+  modes = list.modes || [];
+  const sel = $('mode-select');
+  sel.innerHTML = '';
+  for (const m of modes) {
+    const o = document.createElement('option');
+    o.value = m.mode;
+    o.textContent = m.name + (m.usb_management_may_be_unavailable ? ' (gestione USB limitata)' : '');
+    sel.appendChild(o);
+  }
+  const cfg = (await run('STATUS')).json || {};
+  if (cfg.default_output_mode !== undefined) sel.value = String(cfg.default_output_mode);
+  else if (out.mode !== undefined) sel.value = String(out.mode);
+  const ctrl = (await run('CONTROLLERS')).json || {};
+  const ul = $('controllers');
+  ul.innerHTML = '';
+  for (const c of ctrl.controllers || []) {
+    const li = document.createElement('li');
+    const name = document.createElement('span');
+    name.textContent = c.custom_name || c.name || ('Controller ' + c.index);
+    const tag = document.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = c.kind_name || '';
+    li.append(name, tag);
+    ul.appendChild(li);
+  }
+  if (!ul.children.length) ul.innerHTML = '<li class="tag">Nessun controller memorizzato</li>';
+}
+
+async function guard(fn) {
+  try { await fn(); }
+  catch (e) { setStatus(e.message || String(e), 'err'); }
+}
+
+if (!BlueBridgeBle.supported) {
+  $('unsupported').classList.remove('hidden');
+  $('connect').disabled = true;
+}
+
+$('connect').onclick = () => guard(async () => {
+  setStatus('Ricerca dell\'adattatore…');
+  const name = await bb.connect();
+  showConnected(true);
+  setStatus('Collegato a ' + name, 'ok');
+  await refresh();
+});
+$('disconnect').onclick = () => bb.disconnect();
+bb.addEventListener('disconnect', () => {
+  showConnected(false);
+  setStatus('Connessione chiusa. Se si è collegato un controller è normale: l\'adattatore lascia la radio ai controller.');
+});
+
+$('copy-addr').onclick = async () => {
+  const text = $('info-addr').textContent;
+  try { await navigator.clipboard.writeText(text); setStatus('Indirizzo copiato', 'ok'); }
+  catch { setStatus('Copia non riuscita: seleziona l\'indirizzo a mano', 'err'); }
+};
+$('mode-apply').onclick = () => guard(async () => {
+  await run('OUTPUT_SET', $('mode-select').value);
+  setStatus('Modalità impostata', 'ok');
+  await refresh();
+});
+$('pair-start').onclick = () => guard(async () => { await run('PAIR_START'); setStatus('Pairing avviato: metti il controller in modalità di accoppiamento', 'ok'); });
+$('pair-stop').onclick = () => guard(async () => { await run('PAIR_STOP'); setStatus('Pairing fermato', 'ok'); });
+$('raw-send').onclick = () => guard(async () => {
+  const text = $('raw').value.trim();
+  if (!text) return;
+  const [name, ...args] = text.split('|');
+  await run(name.toUpperCase(), ...args).catch((e) => setStatus(e.message, 'err'));
+});
+$('raw').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('raw-send').click(); });
+</script>
+</body>
+</html>
