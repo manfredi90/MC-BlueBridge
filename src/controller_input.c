@@ -1,4 +1,5 @@
 #include "controller_input.h"
+#include "brawler64.h"
 #include "bluebridge_state.h"
 #include "usb_device.h"
 #include <ctype.h>
@@ -64,6 +65,45 @@ uint8_t bb_hat_from_dpad(uint8_t dpad) {
     return 0;
 }
 
+#if BB_LITE
+void bb_input_submit(const bb_input_state_t* state) {
+    bb_state_update_live_input(state->x, state->y, state->rx, state->ry, state->lt, state->rt, state->dpad, state->buttons);
+    bool captured = bb_capture_process(state->buttons);
+    if (captured && !bb_capture_is_tester()) {
+        bb_gamepad_report_t neutral = {0};
+        bb_state_update_gamepad(&neutral);
+        bb_usb_submit(&neutral);
+        return;
+    }
+    bb_profile_t profile;
+    bb_active_profile_get(&profile);
+    bb_controller_kind_t kind = bb_active_controller_kind();
+    // Test build: N64 ZR arrives as button 7 like every other right trigger.
+    uint8_t right_trigger_input = bb_controller_is_brawler64(kind) ? 10 : 7;
+    bb_gamepad_report_t report = {
+        .x = axis_to_i8(state->x), .y = axis_to_i8(state->y),
+        .rx = axis_to_i8(state->rx), .ry = axis_to_i8(state->ry),
+        .hat = bb_hat_from_dpad(state->dpad)
+    };
+    for (unsigned i = 0; i < BB_BUTTON_COUNT; ++i) {
+        bool pressed = (state->buttons & (1u << i)) != 0;
+        bool trigger = i == 6 || i == right_trigger_input;
+        uint16_t analog = i == 6 ? state->lt : state->rt;
+        if (!pressed && !(trigger && analog)) continue;
+        uint8_t target = profile.button_map[i];
+        if (target >= BB_OUTPUT_BUTTON_COUNT) continue;
+        if (pressed) report.buttons |= (uint16_t)(1u << target);
+        uint8_t value = trigger && analog ? (analog > 255 ? 255 : (uint8_t)analog) : 255;
+        if (target == 6 && value > report.lt) report.lt = value;
+        if (target == 7 && value > report.rt) report.rt = value;
+    }
+    bb_state_update_gamepad(&report);
+    if (captured) {
+        bb_gamepad_report_t neutral = {0};
+        bb_usb_submit(&neutral);
+    } else bb_usb_submit(&report);
+}
+#else
 void bb_input_submit(const bb_input_state_t* state) {
     static uint32_t last_profile_id;
     static uint32_t previous_inputs;
@@ -117,12 +157,9 @@ void bb_input_submit(const bb_input_state_t* state) {
     report.ry = axis_to_i8(ry);
     uint16_t lt = apply_trigger_deadzone(state->lt, profile.trigger_deadzone);
     uint16_t rt = apply_trigger_deadzone(state->rt, profile.trigger_deadzone);
-    bb_controller_t controller;
-    bb_active_controller_get(&controller, NULL);
-    bb_controller_kind_t kind = bb_controller_identify(controller.native_vendor_id, controller.native_product_id, controller.name);
-    // Test build: N64 ZR now arrives as button 7 like every other right trigger.
-    (void)kind;
-    uint8_t right_trigger_input = 7;
+    bb_controller_kind_t kind = bb_active_controller_kind();
+    // Test build: N64 ZR arrives as button 7 like every other right trigger.
+    uint8_t right_trigger_input = bb_controller_is_brawler64(kind) ? 10 : 7;
     report.hat = bb_hat_from_dpad(state->dpad);
     uint16_t mapped = 0;
     uint32_t pressed_edges = state->buttons & ~previous_inputs;
@@ -189,6 +226,16 @@ void bb_input_submit(const bb_input_state_t* state) {
     } else {
         bb_usb_submit(&report);
     }
+}
+#endif
+
+bool bb_controller_model_available(bb_controller_kind_t kind, uint16_t vid) {
+    // In particular, never offer an override for an identified Microsoft pad.
+    return vid != 0x045e && (kind == BB_CONTROLLER_GENERIC || kind == BB_CONTROLLER_XBOX_WIRELESS);
+}
+bb_controller_kind_t bb_controller_model_kind(bb_controller_kind_t kind, uint16_t vid, uint8_t model) {
+    if (model != BB_CONTROLLER_MODEL_BRAWLER64 || !bb_controller_model_available(kind, vid)) return kind;
+    return kind == BB_CONTROLLER_XBOX_WIRELESS ? BB_CONTROLLER_BRAWLER64_XINPUT : BB_CONTROLLER_BRAWLER64_DINPUT;
 }
 
 bb_controller_kind_t bb_controller_identify(uint16_t vid, uint16_t pid, const char* name) {
@@ -266,6 +313,7 @@ const char* bb_controller_button_label(bb_controller_kind_t kind, const char* na
     static const char* switch2[BB_BUTTON_COUNT] = {"B","A","Y","X","L","R","ZL","ZR","Minus","Plus","L Stick","R Stick","Home","Capture","GL","GR","C","L4","R4","L5","P1","P2","P3","P4","Aux 1","Aux 2"};
     static const char* stadia[BB_BUTTON_COUNT] = {"A","B","X","Y","L1","R1","L2","R2","Options","Menu","L3","R3","Stadia","Capture","Assistant","Extra","L4","R4","L5","R5","P1","P2","P3","P4","Aux 1","Aux 2"};
     static const char* n64[BB_BUTTON_COUNT] = {"A","B","Unused","Unused","L","R","Z","ZR","Unused","Start","Unused","Unused","Home","Capture","L4","R4","L5","R5","P1","P2","P3","P4","A3","A4","Aux 1","Aux 2"};
+    static const char* brawler64[BB_BUTTON_COUNT] = {"A","B","C Left","C Right","L","R","ZL","C Down","Minus","Start / Plus","ZR","C Up","Home","Unused","Unused","Unused","Unused","Unused","Unused","Unused","Unused","Unused","Unused","Unused","Unused","Unused"};
     static const char* snes[BB_BUTTON_COUNT] = {"B","A","Y","X","L","R","ZL","ZR","Select","Start","L Stick","R Stick","Home","Capture","L4","R4","L5","R5","P1","P2","P3","P4","A3","A4","Aux 1","Aux 2"};
     static const char* nes[BB_BUTTON_COUNT] = {"B","A","Y","X","L","R","ZL","ZR","Select","Start","L Stick","R Stick","Home","Capture","L4","R4","L5","R5","P1","P2","P3","P4","A3","A4","Aux 1","Aux 2"};
     static const char* genesis[BB_BUTTON_COUNT] = {"B","C","A","X","Y","Z","L","R","Mode","Start","L Stick","R Stick","Home","Capture","L4","R4","L5","R5","P1","P2","P3","P4","A3","A4","Aux 1","Aux 2"};
@@ -277,6 +325,7 @@ const char* bb_controller_button_label(bb_controller_kind_t kind, const char* na
     else if (kind == BB_CONTROLLER_DUALSHOCK3) labels = ds3;
     else if (kind == BB_CONTROLLER_XBOX_WIRELESS || kind == BB_CONTROLLER_XBOX_ONE || kind == BB_CONTROLLER_XBOX_SERIES || kind == BB_CONTROLLER_XBOX_ADAPTIVE || kind == BB_CONTROLLER_XBOX_ELITE) labels = xbox;
     else if (kind == BB_CONTROLLER_STADIA) labels = stadia;
+    else if (bb_controller_is_brawler64(kind)) labels = brawler64;
     else if (kind == BB_CONTROLLER_NSO_N64) labels = n64;
     else if (kind == BB_CONTROLLER_NSO_GAMECUBE) labels = gamecube;
     else if (kind == BB_CONTROLLER_NSO_SNES) labels = snes;
@@ -366,6 +415,11 @@ bb_controller_capabilities_t bb_controller_capabilities(bb_controller_kind_t kin
             c.right_stick = 0;
             c.left_trigger = 0;
             c.right_trigger = 0;
+            break;
+        case BB_CONTROLLER_BRAWLER64_DINPUT:
+        case BB_CONTROLLER_BRAWLER64_XINPUT:
+            c.buttons = BB_BRAWLER64_BUTTONS;
+            c.right_stick = 0;
             break;
         case BB_CONTROLLER_NSO_N64:
             // Test build: C buttons are reported as the right stick.
@@ -459,7 +513,7 @@ const char* bb_controller_kind_name(bb_controller_kind_t kind) {
         case BB_CONTROLLER_WII_REMOTE: return "Wii Remote";
         case BB_CONTROLLER_WII_CLASSIC: return "Wii Classic Controller";
         case BB_CONTROLLER_WII_BALANCE_BOARD: return "Wii Balance Board";
-        case BB_CONTROLLER_XBOX_WIRELESS: return "Xbox Wireless Controller";
+        case BB_CONTROLLER_XBOX_WIRELESS: return "Xbox Controller";
         case BB_CONTROLLER_XBOX_ONE: return "Xbox One Controller";
         case BB_CONTROLLER_XBOX_SERIES: return "Xbox Series Controller";
         case BB_CONTROLLER_XBOX_ADAPTIVE: return "Xbox Adaptive Controller";
@@ -478,6 +532,8 @@ const char* bb_controller_kind_name(bb_controller_kind_t kind) {
         case BB_CONTROLLER_NSO_GENESIS: return "NSO Genesis / Mega Drive Controller";
         case BB_CONTROLLER_NSO_GAMECUBE: return "NSO GameCube Controller";
         case BB_CONTROLLER_SWITCH2_PRO: return "Switch 2 Pro Controller";
+        case BB_CONTROLLER_BRAWLER64_DINPUT: return "Brawler64 NSO Edition (D-Input)";
+        case BB_CONTROLLER_BRAWLER64_XINPUT: return "Brawler64 NSO Edition (X-Input)";
         case BB_CONTROLLER_GENERIC: return "Bluetooth Controller";
         default: return "Unknown Controller";
     }

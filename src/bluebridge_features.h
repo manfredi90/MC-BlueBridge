@@ -1,0 +1,26 @@
+#pragma once
+
+#ifndef BB_LITE
+#define BB_LITE 0
+#endif
+
+#define BLUEBRIDGE_VERSION_BASE "2.1.1"
+// Temporary Lite label: increment for each beta, or set to "" for release.
+#define BLUEBRIDGE_LITE_BETA_SUFFIX " beta-3"
+
+#if BB_LITE
+#define BLUEBRIDGE_VERSION BLUEBRIDGE_VERSION_BASE BLUEBRIDGE_LITE_BETA_SUFFIX
+#define BLUEBRIDGE_PRODUCT "MC BlueBridge Lite"
+#define BLUEBRIDGE_HARDWARE "Pico W"
+#define BLUEBRIDGE_FIRMWARE_MANIFEST "MCBLUEBRIDGE_LITE|" BLUEBRIDGE_VERSION "|PICOW|SCHEMA=17"
+#define BB_MAX_SLOTS 1
+#define BB_OUTPUT_LAST BB_OUTPUT_MISTER
+#else
+#define BLUEBRIDGE_VERSION BLUEBRIDGE_VERSION_BASE
+#define BLUEBRIDGE_PRODUCT "MC BlueBridge"
+#define BLUEBRIDGE_HARDWARE "Pico 2 W"
+#define BLUEBRIDGE_FIRMWARE_MANIFEST "MCBLUEBRIDGE|" BLUEBRIDGE_VERSION "|PICO2W|SCHEMA=17"
+#define BB_MAX_SLOTS 2
+// Test build: the automatic mode follows the official modes.
+#define BB_OUTPUT_LAST BB_OUTPUT_AUTO
+#endif

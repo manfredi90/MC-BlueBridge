@@ -5,15 +5,14 @@
 #include "ds4_aim.h"
 #include "lightbar.h"
 
-#define BLUEBRIDGE_VERSION "2.0.0"
-#define BLUEBRIDGE_FIRMWARE_MANIFEST "MCBLUEBRIDGE|" BLUEBRIDGE_VERSION "|PICO2W|SCHEMA=16"
+#include "bluebridge_features.h"
+#include "controller_input.h"
 #define BLUEBRIDGE_PROTOCOL_VERSION 2
-#define BB_CONFIG_SCHEMA 16
+#define BB_CONFIG_SCHEMA 17
 #define BB_MAX_NAME 32
 #define BB_MAX_PROFILE_NAME 24
 #define BB_MAX_CONTROLLERS 8
 #define BB_MAX_BLOCKED_DEVICES 16
-#define BB_MAX_SLOTS 2
 #define BB_MAX_PROFILES 8
 #define BB_BUTTON_COUNT 26
 #define BB_OUTPUT_BUTTON_COUNT 16
@@ -46,7 +45,6 @@ void bb_touch_mouse_set(bool enabled);
 bb_ds4_aim_t bb_ds4_aim_get(void);
 bb_ds4_aim_t bb_ds4_aim_current(void);
 bool bb_ds4_pointer_settings_set(bb_ds4_aim_t settings,bool mouse);
-#define BB_OUTPUT_LAST BB_OUTPUT_AUTO
 
 typedef struct __attribute__((packed)) {
     int8_t x;
@@ -126,7 +124,15 @@ typedef struct __attribute__((packed)) {
     uint8_t ds4_right_click;
     // Zero inherits the adapter default. Indexed with controllers[], not profiles.
     uint8_t controller_output_overrides[BB_MAX_CONTROLLERS];
+    uint8_t controller_model_overrides[BB_MAX_CONTROLLERS];
 } bb_config_t;
+
+#define BB_CONFIG_V16_SIZE offsetof(bb_config_t, controller_model_overrides)
+// Automatic names/IDs are retained separately from the applied input parser.
+bool bb_controller_model_get(uint8_t index, uint32_t* id, uint8_t* model, bool* available);
+bool bb_controller_model_set(uint8_t index, uint32_t id, uint8_t model);
+bb_controller_kind_t bb_controller_kind_get(uint8_t index);
+void bb_state_set_input_kind(bb_controller_kind_t kind);
 
 #define BB_CONFIG_V15_SIZE offsetof(bb_config_t, controller_output_overrides)
 #define BB_CONFIG_V14_SIZE offsetof(bb_config_t, ds4_right_click)
@@ -223,6 +229,7 @@ void bb_state_get_slot(uint8_t slot, bb_runtime_state_t* out);
 void bb_config_get(bb_config_t* out);
 void bb_active_profile_get(bb_profile_t* out);
 void bb_active_controller_get(bb_controller_t* out, uint8_t* active_index);
+bb_controller_kind_t bb_active_controller_kind(void);
 uint8_t bb_active_profile_index(void);
 uint8_t bb_output_mode_value(void);
 void bb_config_set(const bb_config_t* cfg, bool persist);

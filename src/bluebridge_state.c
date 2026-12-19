@@ -6,8 +6,14 @@
 #include <stdio.h>
 #include <string.h>
 
+#if BB_LITE
+static void lite_profile_sanitize(bb_profile_t* profile);
+#endif
+
+static void set_name(char* dst, size_t size, const char* src, const char* fallback);
 static critical_section_t lock;
 static bb_runtime_state_t runtime_slots[BB_MAX_SLOTS];
+static bb_controller_kind_t runtime_input_kind[BB_MAX_SLOTS];
 static uint8_t io_slot;
 static bool boot_multi;
 static volatile uint8_t live_output_mode;
@@ -130,6 +136,76 @@ bool bb_controller_output_set(uint8_t index, uint32_t id, uint8_t mode) {
     // Apply on the next connection, so editing a preference cannot strand management.
     return ok;
 }
+static bb_controller_kind_t automatic_kind(const bb_controller_t* c) {
+    return bb_controller_identify(c->native_vendor_id, c->native_product_id, c->name);
+}
+static bb_controller_kind_t controller_kind_locked(uint8_t index) {
+    if (index >= config_state.controller_count) return BB_CONTROLLER_GENERIC;
+    for (unsigned slot = 0; slot < BB_MAX_SLOTS; ++slot) {
+        if (runtime_slots[slot].controller_connected && runtime_slots[slot].controller_index == index)
+            return runtime_input_kind[slot];
+    }
+    const bb_controller_t* c = &config_state.controllers[index];
+    return bb_controller_model_kind(automatic_kind(c), c->native_vendor_id, config_state.controller_model_overrides[index]);
+}
+void bb_state_set_input_kind(bb_controller_kind_t kind) {
+    critical_section_enter_blocking(&lock);
+    runtime_input_kind[bb_slot_current()] = kind;
+    critical_section_exit(&lock);
+}
+bb_controller_kind_t bb_controller_kind_get(uint8_t index) {
+    critical_section_enter_blocking(&lock);
+    bb_controller_kind_t kind = controller_kind_locked(index);
+    critical_section_exit(&lock);
+    return kind;
+}
+bool bb_controller_model_get(uint8_t index, uint32_t* id, uint8_t* model, bool* available) {
+    critical_section_enter_blocking(&lock);
+    bool ok = index < config_state.controller_count;
+    if (ok) {
+        const bb_controller_t* c = &config_state.controllers[index];
+        if (id) *id = c->id;
+        if (model) *model = config_state.controller_model_overrides[index];
+        if (available) *available = bb_controller_model_available(automatic_kind(c), c->native_vendor_id);
+    }
+    critical_section_exit(&lock);
+    return ok;
+}
+bool bb_controller_model_set(uint8_t index, uint32_t id, uint8_t model) {
+    if (model > BB_CONTROLLER_MODEL_BRAWLER64) return false;
+    critical_section_enter_blocking(&lock);
+    bool ok = index < config_state.controller_count && config_state.controllers[index].id == id;
+    if (ok && model != BB_CONTROLLER_MODEL_AUTO) {
+        const bb_controller_t* c = &config_state.controllers[index];
+        ok = bb_controller_model_available(automatic_kind(c), c->native_vendor_id);
+    }
+    if (ok && config_state.controller_model_overrides[index] != model) {
+        config_state.controller_model_overrides[index] = model;
+        config_save_pending = true;
+    }
+    critical_section_exit(&lock);
+    return ok; // The Bluetooth host snapshots this preference at activation.
+}
+static bool sanitize_controller_models(bb_config_t* cfg) {
+    bool changed = false;
+    for (unsigned i = 0; i < BB_MAX_CONTROLLERS; ++i) {
+        bb_controller_t* c = &cfg->controllers[i];
+        c->name[BB_MAX_NAME - 1] = 0;
+        // v2.1.0 persisted inferred Brawler names. They are not user choices.
+        if (!strcmp(c->name, "Brawler64 NSO Edition (X-Input)") || !strcmp(c->name, "Brawler64 NSO Edition (D-Input)")) {
+            bool xinput = strstr(c->name, "X-Input") != NULL;
+            set_name(c->name, sizeof(c->name), xinput ? "Xbox Controller" : "Gamepad", "Gamepad");
+            changed = true;
+        }
+        if (cfg->controller_model_overrides[i] > BB_CONTROLLER_MODEL_BRAWLER64 ||
+            i >= cfg->controller_count || !bb_controller_model_available(automatic_kind(c), c->native_vendor_id)) {
+            if (cfg->controller_model_overrides[i]) changed = true;
+            cfg->controller_model_overrides[i] = 0;
+        }
+    }
+    return changed;
+}
+
 void bb_output_recover(void) {
     critical_section_enter_blocking(&lock);
     live_output_mode = BB_OUTPUT_MISTER;
@@ -163,6 +239,9 @@ int bb_controller_slot(uint8_t controller) {
     return slot;
 }
 bool bb_multi_mode_set(bool enabled) {
+#if BB_LITE
+    if (enabled) return false;
+#endif
     critical_section_enter_blocking(&lock);
     if (config_state.multi_controller != enabled) {
         if (enabled) {
@@ -219,6 +298,9 @@ static void init_profile(bb_profile_t* profile, uint32_t id, uint16_t mister_ide
     profile->turbo_enabled = 0;
     profile->turbo_control_mode = 0;
     profile->turbo_control_button = 13;
+#if BB_LITE
+    lite_profile_sanitize(profile);
+#endif
 }
 
 static uint16_t allocate_mister_identity_locked(void) {
@@ -251,6 +333,26 @@ uint32_t bb_config_checksum(const bb_config_t* cfg) {
     return h;
 }
 
+#if BB_LITE
+static void lite_profile_sanitize(bb_profile_t* p) {
+    p->invert_x = p->invert_y = p->invert_rx = p->invert_ry = 0;
+    p->deadzone_left = p->deadzone_right = p->trigger_deadzone = 0;
+    p->turbo_enabled = p->turbo_mask = p->turbo_rate_hz = 0;
+    p->turbo_modifier = p->turbo_control_mode = p->turbo_control_button = 0;
+    memset(p->macros, 0, sizeof(p->macros));
+    for (unsigned i = 0; i < BB_BUTTON_COUNT; ++i)
+        if (p->button_map[i] >= BB_OUTPUT_BUTTON_COUNT) p->button_map[i] = BB_MAP_DISABLED;
+}
+static void lite_config_sanitize(bb_config_t* cfg) {
+    cfg->output_mode = cfg->single_output_mode = BB_OUTPUT_MISTER;
+    cfg->multi_controller = 0;
+    memset(cfg->controller_output_overrides, 0, sizeof(cfg->controller_output_overrides));
+    for (unsigned i = 0; i < BB_MAX_CONTROLLERS; ++i)
+        for (unsigned j = 0; j < BB_MAX_PROFILES; ++j)
+            lite_profile_sanitize(&cfg->controllers[i].profiles[j]);
+}
+#endif
+
 void bb_state_init(void) {
     critical_section_init(&lock);
     memset(runtime_slots, 0, sizeof(runtime_slots));
@@ -260,14 +362,15 @@ void bb_state_init(void) {
     }
     if (!bb_config_load(&config_state)) {
         init_defaults(&config_state);
-    } else if (config_state.schema >= 8 && config_state.schema <= 15) {
+    } else if (config_state.schema >= 8 && config_state.schema <= 16) {
         if(config_state.schema<14){
             config_state.touch_mouse_enabled=0;
             config_state.ds4_aim=bb_ds4_aim_defaults();
             config_state.lightbar=bb_lightbar_defaults();
         }
         if(config_state.schema<15)config_state.ds4_right_click=0;
-        memset(config_state.controller_output_overrides,0,sizeof(config_state.controller_output_overrides));
+        if(config_state.schema<16)memset(config_state.controller_output_overrides,0,sizeof(config_state.controller_output_overrides));
+        memset(config_state.controller_model_overrides,0,sizeof(config_state.controller_model_overrides));
         config_state.schema = BB_CONFIG_SCHEMA;
         if (config_state.output_mode < BB_OUTPUT_MISTER || config_state.output_mode > BB_OUTPUT_LAST) config_state.output_mode = BB_OUTPUT_MISTER;
         config_save_pending = true;
@@ -286,9 +389,13 @@ void bb_state_init(void) {
             config_state.controller_output_overrides[i]=0;config_save_pending=true;
         }
     }
+    if (sanitize_controller_models(&config_state)) config_save_pending = true;
     live_ds4_right_click=config_state.ds4_right_click!=0;
     boot_touch_mouse=config_state.touch_mouse_enabled==1;
     boot_ds4_aim=config_state.ds4_aim;
+#if BB_LITE
+    lite_config_sanitize(&config_state);
+#endif
     boot_multi = config_state.multi_controller == 1;
     config_state.multi_controller = boot_multi;
     if (boot_multi) config_state.output_mode = BB_OUTPUT_MISTER;
@@ -506,6 +613,9 @@ void bb_active_profile_get(bb_profile_t* out) {
     if (config_state.controller_count && input_controller_index_locked() < config_state.controller_count) controller = &config_state.controllers[input_controller_index_locked()];
     if (controller && controller->profile_count && controller->active_profile < controller->profile_count) *out = controller->profiles[controller->active_profile];
     else init_profile(out, 0, 1, "Default");
+#if BB_LITE
+    lite_profile_sanitize(out);
+#endif
     critical_section_exit(&lock);
 }
 
@@ -545,6 +655,20 @@ void bb_active_controller_get(bb_controller_t* out, uint8_t* active_index) {
     critical_section_exit(&lock);
 }
 
+bb_controller_kind_t bb_active_controller_kind(void) {
+    /* The RP2040 Bluetooth stack is only 4 KB. Do not copy all eight
+     * profiles (a 1.2 KB controller record) merely to select input labels
+     * and trigger slots. Match bb_active_controller_get's core/selection. */
+    critical_section_enter_blocking(&lock);
+    uint8_t index = boot_multi && !get_core_num() ? input_controller_index_locked() : selected_controller_index_locked();
+    bb_controller_kind_t kind = BB_CONTROLLER_GENERIC;
+    if (index < config_state.controller_count) {
+        kind = controller_kind_locked(index);
+    }
+    critical_section_exit(&lock);
+    return kind;
+}
+
 uint8_t bb_active_profile_index(void) {
     uint8_t index = 0;
     critical_section_enter_blocking(&lock);
@@ -567,6 +691,9 @@ uint8_t bb_output_mode_value(void) {
 void bb_config_set(const bb_config_t* cfg, bool persist) {
     critical_section_enter_blocking(&lock);
     config_state = *cfg;
+#if BB_LITE
+    lite_config_sanitize(&config_state);
+#endif
     recovery_output = false;
     live_output_mode = config_state.output_mode;
     live_ds4_right_click=config_state.ds4_right_click==1;
@@ -712,6 +839,9 @@ bool bb_profile_rename(uint8_t index, const char* name) {
 }
 
 bool bb_profile_set_mapping(uint8_t profile_index, uint8_t input, uint8_t output) {
+#if BB_LITE
+    if (output >= BB_OUTPUT_BUTTON_COUNT && output != BB_MAP_DISABLED) return false;
+#endif
     bool ok = false;
     critical_section_enter_blocking(&lock);
     if (input < BB_BUTTON_COUNT && output < BB_MAP_TARGET_COUNT && config_state.controller_count) {
@@ -727,6 +857,9 @@ bool bb_profile_set_mapping(uint8_t profile_index, uint8_t input, uint8_t output
 }
 
 bool bb_profile_set_tuning(uint8_t profile_index, uint8_t invert_x, uint8_t invert_y, uint8_t invert_rx, uint8_t invert_ry, uint8_t deadzone_left, uint8_t deadzone_right, uint8_t trigger_deadzone, uint8_t turbo_rate_hz, uint16_t turbo_mask) {
+#if BB_LITE
+    return false;
+#else
     bool ok = false;
     if (deadzone_left > 50 || deadzone_right > 50 || trigger_deadzone > 50 || turbo_rate_hz < 1 || turbo_rate_hz > 30) return false;
     critical_section_enter_blocking(&lock);
@@ -751,9 +884,13 @@ bool bb_profile_set_tuning(uint8_t profile_index, uint8_t invert_x, uint8_t inve
     }
     critical_section_exit(&lock);
     return ok;
+#endif
 }
 
 bool bb_profile_set_turbo_modifier(uint8_t profile_index, uint8_t modifier) {
+#if BB_LITE
+    return false;
+#else
     bool ok = false;
     if (modifier >= BB_BUTTON_COUNT) return false;
     critical_section_enter_blocking(&lock);
@@ -767,9 +904,13 @@ bool bb_profile_set_turbo_modifier(uint8_t profile_index, uint8_t modifier) {
     }
     critical_section_exit(&lock);
     return ok;
+#endif
 }
 
 bool bb_profile_set_macro(uint8_t profile_index, uint8_t macro_index, uint8_t enabled, const char* name, uint16_t output_mask) {
+#if BB_LITE
+    return false;
+#else
     bool ok = false;
     if (macro_index >= BB_MACRO_COUNT) return false;
     critical_section_enter_blocking(&lock);
@@ -795,9 +936,13 @@ bool bb_profile_set_macro(uint8_t profile_index, uint8_t macro_index, uint8_t en
     }
     critical_section_exit(&lock);
     return ok;
+#endif
 }
 
 bool bb_profile_set_turbo_control(uint8_t profile_index, uint8_t enabled, uint8_t mode, uint8_t button) {
+#if BB_LITE
+    return false;
+#else
     bool ok = false;
     if (mode > 2 || button >= BB_BUTTON_COUNT) return false;
     critical_section_enter_blocking(&lock);
@@ -814,6 +959,7 @@ bool bb_profile_set_turbo_control(uint8_t profile_index, uint8_t enabled, uint8_
     }
     critical_section_exit(&lock);
     return ok;
+#endif
 }
 
 bool bb_profile_set_separate_mapping(uint8_t profile_index) {
@@ -874,7 +1020,7 @@ void bb_adapter_custom_name_get(char* out, size_t size) {
 
 void bb_adapter_name_get(char* out, size_t size) {
     bb_adapter_custom_name_get(out, size);
-    if (out && size && !out[0]) set_name(out, size, "", "MC BlueBridge adapter");
+    if (out && size && !out[0]) set_name(out, size, "", BLUEBRIDGE_PRODUCT " adapter");
 }
 
 bool bb_controller_rename(uint8_t index, const char* name) {
@@ -895,7 +1041,9 @@ void bb_controller_name_get(uint8_t index, char* out, size_t size) {
     critical_section_enter_blocking(&lock);
     if (index < config_state.controller_count) {
         const char* custom = config_state.controller_names[index];
-        set_name(out, size, custom[0] ? custom : config_state.controllers[index].name, "Bluetooth Controller");
+        bb_controller_kind_t kind = controller_kind_locked(index);
+        const char* model_name = bb_controller_is_brawler64(kind) ? bb_controller_kind_name(kind) : config_state.controllers[index].name;
+        set_name(out, size, custom[0] ? custom : model_name, "Bluetooth Controller");
     }
     critical_section_exit(&lock);
 }
@@ -908,12 +1056,14 @@ bool bb_controller_forget(uint8_t index, uint8_t address_out[6]) {
         for (uint8_t i = index; i + 1 < config_state.controller_count; ++i) {
             config_state.controllers[i] = config_state.controllers[i + 1];
             config_state.controller_output_overrides[i] = config_state.controller_output_overrides[i + 1];
+            config_state.controller_model_overrides[i] = config_state.controller_model_overrides[i + 1];
             config_state.lightbar.controllers[i]=config_state.lightbar.controllers[i+1];
             memcpy(config_state.controller_names[i], config_state.controller_names[i + 1], BB_MAX_NAME);
         }
         memset(config_state.controller_names[config_state.controller_count - 1], 0, BB_MAX_NAME);
         config_state.lightbar.controllers[config_state.controller_count-1]=(bb_lightbar_choice_t){.rgb=config_state.lightbar.players[0]};
         config_state.controller_output_overrides[config_state.controller_count-1] = 0;
+        config_state.controller_model_overrides[config_state.controller_count-1] = 0;
         config_state.controller_count--;
         if (boot_multi) {
             for (unsigned slot = 0; slot < BB_MAX_SLOTS; ++slot) {
@@ -1076,6 +1226,7 @@ bool bb_controller_activate_or_create(const uint8_t address[6], uint16_t vendor_
         index = config_state.controller_count++;
         bb_controller_t* controller = &config_state.controllers[index];
         config_state.controller_output_overrides[index] = 0;
+        config_state.controller_model_overrides[index] = 0;
         memset(controller, 0, sizeof(*controller));
         controller->id = config_state.next_controller_id++;
         memcpy(controller->bluetooth_address, address, 6);
@@ -1108,6 +1259,8 @@ bool bb_controller_update_identity(uint8_t index, uint16_t vendor_id, uint16_t p
         controller->native_vendor_id = vendor_id;
         controller->native_product_id = product_id;
         set_name(controller->name, sizeof(controller->name), name, "Bluetooth Controller");
+        if (!bb_controller_model_available(automatic_kind(controller), controller->native_vendor_id))
+            config_state.controller_model_overrides[index] = 0;
         config_save_pending = true;
         ok = true;
     }
@@ -1210,7 +1363,14 @@ bool bb_config_import(const bb_config_t* cfg, uint32_t checksum) {
     value = *cfg;
     value.schema = BB_CONFIG_SCHEMA;
     if(cfg->schema<16)memset(value.controller_output_overrides,0,sizeof(value.controller_output_overrides));
+    if(cfg->schema<17)memset(value.controller_model_overrides,0,sizeof(value.controller_model_overrides));
+    for(unsigned i=0;i<BB_MAX_CONTROLLERS;++i)if(value.controller_model_overrides[i]>BB_CONTROLLER_MODEL_BRAWLER64)return false;
+    sanitize_controller_models(&value);
+    #if !BB_LITE
     for(unsigned i=0;i<BB_MAX_CONTROLLERS;++i)if(value.controller_output_overrides[i]>BB_OUTPUT_LAST)return false;
+#else
+    lite_config_sanitize(&value);
+#endif
     if(cfg->schema<15)value.ds4_right_click=0;
     if(value.ds4_right_click>1)return false;
     if(cfg->schema<14){value.touch_mouse_enabled=0;value.ds4_aim=bb_ds4_aim_defaults();value.lightbar=bb_lightbar_defaults();}
