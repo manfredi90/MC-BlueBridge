@@ -24,6 +24,9 @@ bool bb_ble_mgmt_hci_event(const uint8_t* packet, uint16_t size);
 // off; the link stays up while pairing and is dropped when a controller connects.
 void bb_ble_mgmt_service(bool controller_connected, bool pairing);
 
+// Diagnostics as JSON (for the BLE_DIAG serial command).
+void bb_ble_mgmt_diagnostics(char* out, size_t size);
+
 // Core 1 (USB and protocol).
 bool bb_ble_mgmt_take_command(char* out, size_t size);
 bool bb_ble_mgmt_link_up(void);

@@ -438,6 +438,12 @@ static void handle_command(char* text) {
         char out[80];snprintf(out,sizeof(out),"{\"restart_required\":%s}",bb_touch_mouse_get()!=bb_touch_mouse_current()?"true":"false");
         send_ok(id,out);return;
     }
+    if (!strcmp(cmd, "BLE_DIAG")) {
+        char out[1024];
+        bb_ble_mgmt_diagnostics(out, sizeof(out));
+        send_ok(id, out);
+        return;
+    }
     if (!strcmp(cmd, "HELLO")) {
         char out[1536], adapter_name[BB_MAX_NAME], custom_name[BB_MAX_NAME];
         char adapter_id[2 * PICO_UNIQUE_BOARD_ID_SIZE_BYTES + 1];

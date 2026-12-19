@@ -12,6 +12,7 @@
 #include "ble/att_server.h"
 #include "hardware/sync.h"
 #include "pico/stdlib.h"
+#include <stdio.h>
 #include <string.h>
 
 #define MGMT_LINE_MAX 2048u
@@ -41,6 +42,12 @@ static bool prepare_failed;
 static bool send_requested;
 static btstack_timer_source_t pump_timer;
 
+// --- diagnostics (plain counters, read from core 1) ---
+static volatile uint32_t d_adv_on, d_adv_off, d_links, d_links_refused, d_closes, d_last_close_reason;
+static volatile uint32_t d_ccc_writes, d_ccc_value, d_rx_writes, d_rx_bytes, d_rx_rejected, d_lines, d_lines_busy;
+static volatile uint32_t d_taken, d_queued, d_dropped_no_ccc, d_can_send_req, d_can_send_events;
+static volatile uint32_t d_notify_ok, d_notify_fail, d_notify_last_err, d_sent_bytes, d_mtu, d_last_rx_handle, d_link_handle;
+
 // --- shared between the cores ---
 static volatile bool link_up;
 static volatile bool cmd_ready;
@@ -60,6 +67,7 @@ bool bb_ble_mgmt_take_command(char* out, size_t size) {
     out[n] = 0;
     __dmb();
     cmd_ready = false;
+    ++d_taken;
     return true;
 }
 
@@ -79,6 +87,7 @@ size_t bb_ble_mgmt_write_some(const char* text, size_t length) {
     memcpy(&ring[index], text, n);
     __dmb();
     ring_head = head + n;
+    d_queued += n;
     return n;
 }
 
@@ -92,9 +101,11 @@ static void pump(void) {
     if (link == HCI_CON_HANDLE_INVALID || send_requested) return;
     if (ring_head == ring_tail) return;
     if (!(tx_ccc & 1u)) {
+        d_dropped_no_ccc += ring_head - ring_tail;
         ring_drop();   // nobody listening
         return;
     }
+    ++d_can_send_req;
     send_requested = true;
     att_server_request_can_send_now_event(link);
 }
@@ -108,14 +119,20 @@ static void send_chunk(void) {
     uint32_t available = head - tail;
     if (!available) return;
     uint16_t mtu = att_server_get_mtu(link);
+    d_mtu = mtu;
     uint32_t n = mtu > 3 ? (uint32_t)(mtu - 3) : 20u;
     uint32_t index = tail & (MGMT_RING_SIZE - 1u);
     if (n > MGMT_RING_SIZE - index) n = MGMT_RING_SIZE - index;
     if (n > available) n = available;
-    if (att_server_notify(link, tx_value_handle, &ring[index], (uint16_t)n) != ERROR_CODE_SUCCESS) {
+    uint8_t status = att_server_notify(link, tx_value_handle, &ring[index], (uint16_t)n);
+    if (status != ERROR_CODE_SUCCESS) {
+        ++d_notify_fail;
+        d_notify_last_err = status;
         pump();   // retry on the next can-send-now
         return;
     }
+    ++d_notify_ok;
+    d_sent_bytes += n;
     __dmb();
     ring_tail = tail + n;
     pump();
@@ -132,11 +149,16 @@ static void att_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
     (void)channel;
     (void)size;
     if (packet_type != HCI_EVENT_PACKET) return;
-    if (hci_event_packet_get_type(packet) == ATT_EVENT_CAN_SEND_NOW) send_chunk();
+    if (hci_event_packet_get_type(packet) == ATT_EVENT_CAN_SEND_NOW) {
+        ++d_can_send_events;
+        send_chunk();
+    }
 }
 
 static void link_opened(hci_con_handle_t handle) {
     link = handle;
+    ++d_links;
+    d_link_handle = handle;
     tx_ccc = 0;
     rx_used = 0;
     rx_overflow = false;
@@ -153,6 +175,7 @@ static void link_opened(hci_con_handle_t handle) {
 }
 
 static void link_closed(void) {
+    ++d_closes;
     link_up = false;
     cmd_ready = false;   // a command not taken yet would run with nobody to answer
     link = HCI_CON_HANDLE_INVALID;
@@ -173,7 +196,9 @@ static void feed(const uint8_t* data, uint16_t size) {
             continue;
         }
         // One command at a time: clients wait for the answer before sending the next.
+        if (rx_used && !rx_overflow && cmd_ready) ++d_lines_busy;
         if (rx_used && !rx_overflow && !cmd_ready) {
+            ++d_lines;
             memcpy(cmd_slot, rx_line, rx_used);
             cmd_slot[rx_used] = 0;
             __dmb();
@@ -207,17 +232,25 @@ uint16_t bb_ble_mgmt_att_read(uint16_t handle, uint16_t attribute, uint16_t offs
 }
 
 int bb_ble_mgmt_att_write(uint16_t handle, uint16_t attribute, uint16_t transaction, uint16_t offset, uint8_t* buffer, uint16_t size) {
-    if (handle != link || link == HCI_CON_HANDLE_INVALID) return ATT_ERROR_WRITE_NOT_PERMITTED;
+    d_last_rx_handle = handle;
+    if (handle != link || link == HCI_CON_HANDLE_INVALID) {
+        ++d_rx_rejected;
+        return ATT_ERROR_WRITE_NOT_PERMITTED;
+    }
     if (attribute == tx_ccc_handle) {
+        ++d_ccc_writes;
         if (transaction != ATT_TRANSACTION_MODE_NONE) return ATT_ERROR_REQUEST_NOT_SUPPORTED;
         if (offset) return ATT_ERROR_INVALID_OFFSET;
         if (size != 2) return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH;
         tx_ccc = little_endian_read_16(buffer, 0);
+        d_ccc_value = tx_ccc;
         return ATT_ERROR_SUCCESS;
     }
     if (attribute != rx_value_handle) return ATT_ERROR_WRITE_NOT_PERMITTED;
     switch (transaction) {
         case ATT_TRANSACTION_MODE_NONE:
+            ++d_rx_writes;
+            d_rx_bytes += size;
             feed(buffer, size);
             return ATT_ERROR_SUCCESS;
         case ATT_TRANSACTION_MODE_ACTIVE:
@@ -257,13 +290,16 @@ bool bb_ble_mgmt_hci_event(const uint8_t* packet, uint16_t size) {
             // by itself after the link closes (bb_ble_mgmt_service decides).
             gap_advertisements_enable(0);
             advertising = false;
-            if (link != HCI_CON_HANDLE_INVALID) gap_disconnect(handle);
-            else link_opened(handle);
+            if (link != HCI_CON_HANDLE_INVALID) {
+                ++d_links_refused;
+                gap_disconnect(handle);
+            } else link_opened(handle);
             return true;
         }
         case HCI_EVENT_DISCONNECTION_COMPLETE: {
             hci_con_handle_t handle = hci_event_disconnection_complete_get_connection_handle(packet);
             if (link == HCI_CON_HANDLE_INVALID || handle != link) return false;
+            d_last_close_reason = hci_event_disconnection_complete_get_reason(packet);
             link_closed();
             return true;
         }
@@ -318,9 +354,33 @@ void bb_ble_mgmt_service(bool controller_connected, bool pairing) {
     if (allowed && !advertising) {
         configure_advertising();   // picks up a renamed adapter
         gap_advertisements_enable(1);
+        ++d_adv_on;
         advertising = true;
     } else if (!allowed && advertising) {
         gap_advertisements_enable(0);
         advertising = false;
+        ++d_adv_off;
     }
+}
+
+void bb_ble_mgmt_diagnostics(char* out, size_t size) {
+    snprintf(out, size,
+        "{\"advertising\":%s,\"adv_on\":%lu,\"adv_off\":%lu,\"link_up\":%s,\"link_handle\":%lu,"
+        "\"links\":%lu,\"links_refused\":%lu,\"closes\":%lu,\"last_close_reason\":%lu,"
+        "\"rx_handle\":%u,\"tx_handle\":%u,\"ccc_handle\":%u,"
+        "\"ccc_writes\":%lu,\"ccc_value\":%lu,\"rx_writes\":%lu,\"rx_bytes\":%lu,\"rx_rejected\":%lu,\"last_rx_conn\":%lu,"
+        "\"lines\":%lu,\"lines_busy\":%lu,\"cmd_pending\":%s,\"taken\":%lu,\"queued\":%lu,\"dropped_no_ccc\":%lu,"
+        "\"can_send_req\":%lu,\"can_send_events\":%lu,\"notify_ok\":%lu,\"notify_fail\":%lu,\"notify_last_err\":%lu,"
+        "\"sent_bytes\":%lu,\"mtu\":%lu,\"ring_pending\":%lu}",
+        advertising ? "true" : "false", (unsigned long)d_adv_on, (unsigned long)d_adv_off,
+        link_up ? "true" : "false", (unsigned long)d_link_handle,
+        (unsigned long)d_links, (unsigned long)d_links_refused, (unsigned long)d_closes, (unsigned long)d_last_close_reason,
+        rx_value_handle, tx_value_handle, tx_ccc_handle,
+        (unsigned long)d_ccc_writes, (unsigned long)d_ccc_value, (unsigned long)d_rx_writes, (unsigned long)d_rx_bytes,
+        (unsigned long)d_rx_rejected, (unsigned long)d_last_rx_handle,
+        (unsigned long)d_lines, (unsigned long)d_lines_busy, cmd_ready ? "true" : "false", (unsigned long)d_taken,
+        (unsigned long)d_queued, (unsigned long)d_dropped_no_ccc,
+        (unsigned long)d_can_send_req, (unsigned long)d_can_send_events, (unsigned long)d_notify_ok,
+        (unsigned long)d_notify_fail, (unsigned long)d_notify_last_err,
+        (unsigned long)d_sent_bytes, (unsigned long)d_mtu, (unsigned long)(ring_head - ring_tail));
 }
