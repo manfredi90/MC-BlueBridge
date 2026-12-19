@@ -88,6 +88,16 @@ It can manage controllers, profiles and adapter settings, but it **does not inst
 
 Firmware updates should be performed using MiSTer Companion or by manually flashing a UF2 file.
 
+### Bluetooth management (test build)
+
+This test build can also be managed over Bluetooth LE, from a phone or computer, with the same commands as the USB serial port.
+
+- The adapter is visible only while **no controller is connected** and pairing is off, so management never shares the radio with a controller in use.
+- The management link closes as soon as a controller connects. Pairing can be started from the phone; the link closes when the controller pairs.
+- Test page: **https://manfredi90.github.io/MC-BlueBridge/** (Chrome on Android, Chrome or Edge on a computer; on iPhone use a Web Bluetooth browser such as Bluefy).
+
+The GATT service is `7b1e0001-4f5c-4b8e-9d2a-8c3e5b6a1f00`: write commands to `7b1e0002-…` and receive responses as notifications on `7b1e0003-…`, one `BB1|…` line each, exactly as over USB.
+
 ## Pairing controllers
 
 Connect BlueBridge to a supported USB host and start pairing from MiSTer Companion, Companion Remote or the BlueBridge website.
