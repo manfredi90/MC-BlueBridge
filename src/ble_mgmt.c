@@ -19,6 +19,7 @@
 #define MGMT_PREPARE_MAX 512u
 #define MGMT_RING_SIZE 4096u          // power of two
 #define MGMT_PUMP_MS 5u
+#define MGMT_NOTIFY_MAX 244u
 
 // UUIDs in big-endian (string) order.
 static const uint8_t service_uuid[16] = {0x7b, 0x1e, 0x00, 0x01, 0x4f, 0x5c, 0x4b, 0x8e, 0x9d, 0x2a, 0x8c, 0x3e, 0x5b, 0x6a, 0x1f, 0x00};
@@ -120,7 +121,10 @@ static void send_chunk(void) {
     if (!available) return;
     uint16_t mtu = att_server_get_mtu(link);
     d_mtu = mtu;
+    // An attribute value is at most 512 bytes and Android drops longer notifications
+    // even when the MTU allows them; 244 bytes also fill exactly one LE data packet.
     uint32_t n = mtu > 3 ? (uint32_t)(mtu - 3) : 20u;
+    if (n > MGMT_NOTIFY_MAX) n = MGMT_NOTIFY_MAX;
     uint32_t index = tail & (MGMT_RING_SIZE - 1u);
     if (n > MGMT_RING_SIZE - index) n = MGMT_RING_SIZE - index;
     if (n > available) n = available;
